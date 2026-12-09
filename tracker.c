@@ -7,14 +7,27 @@
 #include <netinet/in.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <dirent.h>
 #include <time.h>
 #include <openssl/evp.h>
+#include <pthread.h>
+#include <sys/stat.h>
 
 #define BACKLOG 10
 #define MAXLINE 200
 
+// values read from sconfig: port, shared directory, dead-peer timeout in seconds
+int server_port = 3490;
+char shared_dir[100] = "torrents";
+long peer_timeout = 900;
+
+// only one worker thread at a time may read or change the tracker files
+pthread_mutex_t tracker_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void load_config(const char *filename);
+void *peer_thread(void *arg);
 int peer_handler(int);
 void handle_list_req(int);
 void handle_createtracker_req(int, char*);
@@ -23,13 +36,15 @@ void handle_update_tracker_req(int, char*);
 int calculate_md5(const char *path, char *md5_text);
 
 int main(){
-   pid_t pid;
    int sockid, sock_child;
-   int server_port = 3490;
    struct sockaddr_in server_addr, client_addr;   
+   load_config("sconfig"); // port, shared directory and peer timeout
+   mkdir(shared_dir, 0755); // create the shared directory if it does not exist yet
    if ((sockid = socket(AF_INET,SOCK_STREAM,0)) < 0){//create socket connection oriented
 	   printf("socket cannot be created \n"); exit(0);  
    }
+   int opt = 1;
+   setsockopt(sockid, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)); // allow restarting the tracker right away
     
    //socket created at this stage
    //now associate the socket with local port to allow listening incoming connections
@@ -54,49 +69,87 @@ int main(){
 		   printf("Tracker Cannot accept...\n"); exit(0); 
 	   }
 
-	   printf("Connection accepted\n");
-
-	   if ((pid=fork())==0){//New child process will serve the requester client. separate child will serve separate client
-		   close(sockid);   //child does not need listener
-		   peer_handler(sock_child);//child is serving the client.		   
-		   close (sock_child);// printf("\n 1. closed");
-		   exit(0);         // kill the process. child process all done with work
-        }
-	   close(sock_child);  // parent all done with client, only child will communicate with that client from now
+	   // New worker thread will serve the requester client. separate thread will serve separate client
+	   int *arg = malloc(sizeof(int));
+	   pthread_t tid;
+	   if (arg == NULL){
+		   printf("Out of memory\n"); close(sock_child); continue;
+	   }
+	   *arg = sock_child;
+	   if (pthread_create(&tid, NULL, peer_thread, arg) != 0){
+		   printf("Cannot create worker thread\n"); close(sock_child); free(arg); continue;
+	   }
+	   pthread_detach(tid); // the thread cleans up after itself when it is done
 	   
      }  //accept loop ends            
 } // main fun ends  
-     
+
+// worker thread: serve one request, then close the connection
+void *peer_thread(void *arg){
+	int sock_child = *(int *)arg;
+	free(arg);
+	peer_handler(sock_child);
+	close(sock_child);
+	return NULL;
+}
+
+// reads sconfig: line 1 port, line 2 shared directory, line 3 dead-peer timeout (seconds)
+void load_config(const char *filename){
+	FILE *fp = fopen(filename, "r");
+	char line[100];
+	if (fp == NULL){
+		printf("Cannot open %s, using defaults\n", filename);
+		return;
+	}
+	if (fgets(line, sizeof(line), fp) != NULL) server_port = atoi(line);
+	if (fgets(line, sizeof(line), fp) != NULL){
+		line[strcspn(line, "\r\n")] = '\0';
+		strcpy(shared_dir, line);
+	}
+	if (fgets(line, sizeof(line), fp) != NULL) peer_timeout = atol(line);
+	fclose(fp);
+	printf("Config: port %d, shared directory %s, peer timeout %lds\n", server_port, shared_dir, peer_timeout);
+}
+
 
 
 
 int peer_handler(int sock_child){ // function for file transfer. child process will call this function     
     //start handiling client request
-	printf("Peer handler reached\n");	
 	int length;
 	char read_msg[MAXLINE];
-	length=read(sock_child,read_msg,MAXLINE);			
+	length=read(sock_child,read_msg,MAXLINE-1); // leave room for the '\0'
+	if (length <= 0){
+		return 0;
+	}
 	read_msg[length]='\0';
-	printf("read_msg: %s\n", read_msg);
-	if((!strcmp(read_msg, "<REQ LIST>"))||(!strcmp(read_msg, "req list"))||(!strcmp(read_msg, "<REQ LIST>"))||(!strcmp(read_msg, "<REQ LIST>\n"))){//list command received
+	// commands may also be typed by hand without the < >: add the '<' the parsers expect
+	if (read_msg[0] != '<' && length < MAXLINE - 1){
+		memmove(read_msg + 1, read_msg, length + 1);
+		read_msg[0] = '<';
+	}
+	pthread_mutex_lock(&tracker_lock); // one request at a time touches the tracker files
+	if((!strcmp(read_msg, "<REQ LIST>"))||(!strcmp(read_msg, "req list"))||(!strcmp(read_msg, "<REQ LIST>"))||(!strcmp(read_msg, "<REQ LIST>\n"))||(!strncasecmp(read_msg, "<REQ LIST", 9))){//list command received
 		handle_list_req(sock_child);// handle list request
 		printf("list request handled.\n");
+	}
+
+	// createtracker/updatetracker are checked before GET, so a file name containing "get" is not taken for a GET
+	else if((strstr(read_msg,"createtracker")!=NULL)||(strstr(read_msg,"Createtracker")!=NULL)||(strstr(read_msg,"CREATETRACKER")!=NULL))
+	{// createtracker command received
+		handle_createtracker_req(sock_child, read_msg);
+		
+	}
+	else if((strstr(read_msg,"updatetracker")!=NULL)||(strstr(read_msg,"Updatetracker")!=NULL)||(strstr(read_msg,"UPDATETRACKER")!=NULL)){// updatetracker command received
+		handle_update_tracker_req(sock_child, read_msg);		
 	}
 
 	else if((strstr(read_msg,"get")!=NULL)||(strstr(read_msg,"GET")!=NULL))
 	{// get command received		
 		handle_get_req(sock_child, read_msg);		
 	}
-
-	else if((strstr(read_msg,"createtracker")!=NULL)||(strstr(read_msg,"Createtracker")!=NULL)||(strstr(read_msg,"CREATETRACKER")!=NULL))
-	{// get command received
-		handle_createtracker_req(sock_child, read_msg);
-		
-	}
-	else if((strstr(read_msg,"updatetracker")!=NULL)||(strstr(read_msg,"Updatetracker")!=NULL)||(strstr(read_msg,"UPDATETRACKER")!=NULL)){// get command received
-		handle_update_tracker_req(sock_child, read_msg);		
-	}
-	
+	pthread_mutex_unlock(&tracker_lock);
+	return 0;
 }//end client handler function
 
 //handles the peer requesting the available files
@@ -109,7 +162,7 @@ void handle_list_req(int child_socket)
 	int count = 0;
 
 	//opens the torrents directory
-	dir = opendir("torrents");
+	dir = opendir(shared_dir);
     if (dir == NULL)
 	{
 		printf("Cannot open torrents directory\n");
@@ -128,7 +181,7 @@ void handle_list_req(int child_socket)
 			}
 			char path[512];
 
-			snprintf(path, sizeof(path), "torrents/%s", entry->d_name);
+			snprintf(path, sizeof(path), "%s/%s", shared_dir, entry->d_name);
 
 			FILE *fp = fopen(path, "r");
 
@@ -185,7 +238,7 @@ void handle_createtracker_req (int child_soc, char * request)
 	printf("Peer: %s:%d\n", ip, port);
 
 	char path[512];
-	snprintf(path, sizeof(path), "torrents/%s.track", fname);
+	snprintf(path, sizeof(path), "%s/%s.track", shared_dir, fname);
 
 	FILE *fp = fopen(path, "wx"); //create a new file for writing but fail if it already exists
 
@@ -203,6 +256,7 @@ void handle_createtracker_req (int child_soc, char * request)
 		}
 
 		write(child_soc, reply, strlen(reply));
+		return;
 	}
 
 	long timestamp = (long)time(NULL);
@@ -222,7 +276,7 @@ void handle_createtracker_req (int child_soc, char * request)
 
 	if (result < 0 || close_resuslt != 0)
 	{
-		reply = "<createracker fail>\n";
+		reply = "<createtracker fail>\n";
 	}
 	else
 	{
@@ -248,7 +302,7 @@ void handle_get_req(int child_soc, char* get_message)
 	DIR *dir;
 	struct dirent * entry;
 
-	dir = opendir("torrents");
+	dir = opendir(shared_dir);
 
 	if (dir == NULL)
 	{
@@ -259,12 +313,11 @@ void handle_get_req(int child_soc, char* get_message)
 	{
 		while ((entry = readdir(dir)) != NULL)
 		{
-			printf("Current File in iteration: %s\n", entry -> d_name);
 			if (!strcmp(fnamewext, entry -> d_name)) //found matchin file
 			{
 				//return the files contents and compute the checksum for it
 				char path[512];
-				snprintf(path, sizeof(path), "torrents/%s", entry -> d_name);
+				snprintf(path, sizeof(path), "%s/%s", shared_dir, entry -> d_name);
 				FILE * return_file = fopen(path, "r");
 
 				if (return_file == NULL)
@@ -327,7 +380,7 @@ void handle_update_tracker_req(int child_soc, char* get_message)
 
 	DIR * dir;
 	struct dirent *entry; 
-	dir = opendir("torrents");
+	dir = opendir(shared_dir);
 	
 	if (dir == NULL)
 	{
@@ -348,7 +401,7 @@ void handle_update_tracker_req(int child_soc, char* get_message)
 			{
 				tracker_found = 1;
 			 	char path[512];
-			 	snprintf(path, sizeof(path), "torrents/%s", entry->d_name);
+			 	snprintf(path, sizeof(path), "%s/%s", shared_dir, entry->d_name);
 				FILE * update_file = fopen(path, "r");
 
 				if (update_file == NULL)
@@ -389,6 +442,11 @@ void handle_update_tracker_req(int child_soc, char* get_message)
 						fprintf(temp_file, "%s:%d:%ld:%ld:%ld\n", ip_address, port, start_bytes, end_bytes, timestamp);
 						peer_found = 1;
 					}
+					else if (fields == 5 && timestamp - saved_time > peer_timeout)
+					{
+						// peer has not updated within the timeout: it is dead, leave it out
+						printf("Removed dead peer %s:%d from %s\n", saved_ip, saved_port, tracker_name);
+					}
 					else
 					{
 						fputs(line, temp_file);
@@ -397,6 +455,7 @@ void handle_update_tracker_req(int child_soc, char* get_message)
 
 				if (peer_found == 0)
 				{
+					printf("Added peer %s:%d to %s\n", ip_address, port, tracker_name);
 					fprintf(temp_file, "%s:%d:%ld:%ld:%ld\n", ip_address, port, start_bytes, end_bytes, timestamp);
 				}
 

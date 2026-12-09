@@ -6,3 +6,7 @@ peer2/peer
 peer3/peer
 *.o
 *.pdf
+TrackerFolder/tracker
+peer*/PeerFolder/
+peer*/cache/
+.everywhere/
